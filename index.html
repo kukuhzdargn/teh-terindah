@@ -1108,7 +1108,9 @@ async function deleteStock(id){
 
 /* ============ MODAL & PENGELUARAN TAB ============ */
 function renderModalTab(){
-  const date = todayStr();
+  const date = modalFilterDate;
+  const isToday = date === todayStr();
+  const lbl = isToday ? 'Hari Ini' : 'Tanggal Ini';
   const modalAwal = state.dailyCapital[date] || 0;
   const expensesToday = state.expenses.filter(e=>e.date===date);
   const totalPengeluaran = expensesToday.reduce((s,e)=>s+e.amount,0);
@@ -1121,9 +1123,15 @@ function renderModalTab(){
   const totalDiskon = trxToday.reduce((s,t)=>s+(t.discount||0),0);
 
   return `
-    <div style="margin-bottom:18px; display:flex; justify-content:space-between; align-items:center;">
-      <div class="section-title" style="margin:0;">${formatDateHuman(date)}</div>
-      <button class="btn" onclick="openCapitalDialog()">${modalAwal>0?'Ubah':'Set'} Modal Hari Ini</button>
+    <div style="margin-bottom:18px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+      <div>
+        <div class="section-title" style="margin:0 0 8px 0;">${formatDateHuman(date)}</div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+          <input type="date" value="${date}" style="max-width:190px;" onchange="modalFilterDate=this.value||todayStr(); renderContent();">
+          ${!isToday ? `<button class="btn" onclick="modalFilterDate=todayStr(); renderContent();">Kembali ke hari ini</button>` : ''}
+        </div>
+      </div>
+      <button class="btn" onclick="openCapitalDialog()">${modalAwal>0?'Ubah':'Set'} Modal ${lbl}</button>
     </div>
     <div class="tiles">
       <div class="tile matcha"><div class="tile-label">Modal Awal</div><div class="tile-value">${formatRupiah(modalAwal)}</div></div>
@@ -1138,10 +1146,10 @@ function renderModalTab(){
 
     <div class="card pad">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
-        <div class="section-title" style="margin:0;">Pengeluaran Hari Ini</div>
+        <div class="section-title" style="margin:0;">Pengeluaran ${lbl}</div>
         <button class="btn btn-primary" onclick="openExpenseDialog()">+ Tambah Pengeluaran</button>
       </div>
-      ${expensesToday.length===0 ? `<div class="empty"><div class="empty-illustration">🧾</div>Belum ada pengeluaran hari ini.</div>` : `
+      ${expensesToday.length===0 ? `<div class="empty"><div class="empty-illustration">🧾</div>Belum ada pengeluaran ${isToday?'hari ini':'di tanggal ini'}.</div>` : `
       <table>
         <thead><tr><th>Waktu</th><th>Keterangan</th><th>Jumlah</th><th></th></tr></thead>
         <tbody>
@@ -1159,13 +1167,13 @@ function renderModalTab(){
   `;
 }
 function openCapitalDialog(){
-  const date = todayStr();
+  const date = modalFilterDate;
   const current = state.dailyCapital[date] || '';
   const root = document.getElementById('dialogRoot');
   root.innerHTML = `
     <div class="overlay" onclick="if(event.target===this) closeDialog()">
       <div class="dialog">
-        <h3>Modal Hari Ini</h3>
+        <h3>Modal ${escapeHtml(formatDateHuman(date))}</h3>
         <div class="field"><label>Jumlah modal (Rp)</label><input type="number" id="f_capital" min="0" value="${current}" placeholder="0"></div>
         <div class="dialog-actions">
           <button class="btn" onclick="closeDialog()">Batal</button>
@@ -1177,11 +1185,11 @@ function openCapitalDialog(){
 }
 async function saveCapital(){
   const val = Number(document.getElementById('f_capital').value)||0;
-  state.dailyCapital[todayStr()] = val;
+  state.dailyCapital[modalFilterDate] = val;
   await saveState();
   closeDialog();
   renderContent();
-  showToast('Modal harian disimpan.');
+  showToast('Modal disimpan.');
 }
 function openExpenseDialog(){
   const root = document.getElementById('dialogRoot');
@@ -1204,7 +1212,7 @@ async function saveExpense(){
   const amount = Number(document.getElementById('f_eamt').value)||0;
   if(!desc){ showToast('Keterangan wajib diisi.'); return; }
   if(amount<=0){ showToast('Jumlah harus lebih dari 0.'); return; }
-  state.expenses.push({id:genId(), ts:Date.now(), date:todayStr(), desc, amount});
+  state.expenses.push({id:genId(), ts:Date.now(), date:modalFilterDate, desc, amount});
   await saveState();
   closeDialog();
   renderContent();
@@ -1218,6 +1226,7 @@ async function deleteExpense(id){
 }
 
 /* ============ RIWAYAT TAB ============ */
+let modalFilterDate = todayStr();
 let riwayatFilterDate = todayStr();
 function renderRiwayatTab(){
   const dayAll = state.transactions.filter(t=>t.date===riwayatFilterDate);

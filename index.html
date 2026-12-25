@@ -495,6 +495,7 @@ async function loadState(){
 async function saveState(){
   try{
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    setTimeout(()=>pushCloud(), 0);
   }catch(e){
     console.error('save error', e);
     showToast('Gagal menyimpan. Penyimpanan mungkin penuh, coba kurangi jumlah foto.');
@@ -563,7 +564,7 @@ function normalizeDbUrl(u){
 }
 async function syncQueue(){
   const url = normalizeDbUrl(state.settings.dbUrl);
-  if(!url) return false;
+  if(!url || isPantau()) return false;
   const date = todayStr();
   const orders = {};
   state.transactions.forEach(t=>{
@@ -572,7 +573,7 @@ async function syncQueue(){
     }
   });
   try{
-    const res = await fetch(url + '/antrian/aktif.json', {method:'PUT', body: JSON.stringify({updated:Date.now(), orders})});
+    const res = await fetch(url + '/antrian/aktif.json' + await authQ(), {method:'PUT', body: JSON.stringify({updated:Date.now(), orders})});
     if(!res.ok) throw new Error('HTTP '+res.status);
     queueSyncState = 'ok';
     return true;
@@ -676,6 +677,7 @@ const TABS = [
 
 function renderTabs(){
   const bar = document.getElementById('tabsBar');
+  if(isPantau()){ bar.innerHTML = '<button class="tab-btn active">Pantau Penjualan</button>'; return; }
   bar.innerHTML = TABS.map(t => `<button class="tab-btn ${t.id===currentTab?'active':''}" onclick="switchTab('${t.id}')">${t.label}${t.id==='antrian'?queueBadge():''}</button>`).join('');
 }
 function playTabAnim(){
@@ -695,7 +697,8 @@ function switchTab(id){
 
 function renderContent(){
   const c = document.getElementById('content');
-  if(currentTab==='kasir') c.innerHTML = renderKasir();
+  if(isPantau()) c.innerHTML = renderPantau();
+  else if(currentTab==='kasir') c.innerHTML = renderKasir();
   else if(currentTab==='antrian') c.innerHTML = renderAntrianTab();
   else if(currentTab==='menu') c.innerHTML = renderMenuTab();
   else if(currentTab==='stok') c.innerHTML = renderStokTab();
@@ -1274,6 +1277,7 @@ function reprintById(id){
 
 /* ============ SETTINGS ============ */
 function openSettings(){
+  if(isPantau()){ openCloudDialog(); return; }
   const s = state.settings;
   const root = document.getElementById('dialogRoot');
   root.innerHTML = `
@@ -1290,6 +1294,7 @@ function openSettings(){
             <option value="58" ${s.receiptWidth==='58'?'selected':''}>58mm</option>
           </select>
         </div>
+        <div class="field"><button class="btn btn-primary" onclick="openCloudDialog()">📡 Pantau dari HP lain</button></div>
         <div class="field" style="border-top:1px solid var(--line); padding-top:14px; margin-top:6px;">
           <label>Layar antrian TV (alamat Firebase Database)</label>
           <input type="text" id="f_dburl" value="${escapeHtml(s.dbUrl||'')}" placeholder="https://nama-proyek-default-rtdb.asia-southeast1.firebasedatabase.app">
@@ -1342,7 +1347,7 @@ async function fbGet(path){
   return r.json();
 }
 async function fbPut(path, data){
-  const r = await fetch(dbBase() + path + '.json', {method:'PUT', body: JSON.stringify(data)});
+  const r = await fetch(dbBase() + path + '.json' + await authQ(), {method:'PUT', body: JSON.stringify(data)});
   if(!r.ok) throw new Error('HTTP '+r.status);
 }
 async function bumpMediaVersion(){ await fbPut('/antrian/mediaVersion', Date.now()); }
@@ -1613,6 +1618,116 @@ async function saveSettings(){
   showToast('Pengaturan disimpan.');
 }
 
+/* ============ PANTAU DARI HP LAIN (Firebase) ============ */
+const CLOUD_KEY='teh-terindah-cloud';
+let cloud={}; try{ cloud=JSON.parse(localStorage.getItem(CLOUD_KEY))||{}; }catch(e){}
+let tok={v:'',exp:0}, pushing=false, again=false, remote=cloud.cache||null, pantauDate=todayStr(), pantauInfo='Memuat...';
+const openTrx=new Set();
+const saveCloud=()=>{ try{ localStorage.setItem(CLOUD_KEY,JSON.stringify(cloud)); }catch(e){} };
+const isPantau=()=>cloud.role==='pantau' && !!cloud.refresh;
+
+async function authQ(){
+  if(!cloud.refresh) return '';
+  if(Date.now()>tok.exp){
+    const r=await fetch('https://securetoken.googleapis.com/v1/token?key='+encodeURIComponent(cloud.key),{method:'POST',
+      headers:{'Content-Type':'application/x-www-form-urlencoded'},
+      body:'grant_type=refresh_token&refresh_token='+encodeURIComponent(cloud.refresh)});
+    if(!r.ok) throw new Error('login');
+    const d=await r.json();
+    tok={v:d.id_token,exp:Date.now()+(d.expires_in-60)*1000};
+  }
+  return '?auth='+tok.v;
+}
+/* HP kasir: kirim hanya data yang baru atau berubah */
+async function pushCloud(){
+  if(cloud.role!=='kasir' || !cloud.refresh || !dbBase()) return;
+  if(pushing){ again=true; return; }
+  pushing=true;
+  try{
+    const now={};
+    state.transactions.forEach(t=>now['trx/'+t.id]=t);
+    state.expenses.forEach(e=>now['exp/'+e.id]=e);
+    Object.keys(state.dailyCapital).forEach(d=>now['capital/'+d]=state.dailyCapital[d]);
+    const sent=cloud.sent||{}, patch={}, next={};
+    for(const k in now){ next[k]=JSON.stringify(now[k]); if(sent[k]!==next[k]) patch[k]=now[k]; }
+    for(const k in sent){ if(!(k in now)){ if(k.startsWith('exp/')) patch[k]=null; else next[k]=sent[k]; } }
+    if(Object.keys(patch).length){
+      patch.updated=Date.now();
+      const r=await fetch(dbBase()+'/pos.json'+await authQ(),{method:'PATCH',body:JSON.stringify(patch)});
+      if(!r.ok) throw new Error('HTTP '+r.status);
+      cloud.sent=next; saveCloud();
+    }
+  }catch(e){ console.error('push',e); }
+  pushing=false;
+  if(again){ again=false; pushCloud(); }
+}
+/* HP pemantau: hanya membaca */
+async function pullCloud(){
+  if(!isPantau()) return;
+  try{
+    const r=await fetch(dbBase()+'/pos.json'+await authQ(),{cache:'no-store'});
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    remote=await r.json()||{};
+    cloud.cache=remote; saveCloud();
+    pantauInfo=remote.updated ? 'Data terakhir dari kasir: '+new Date(remote.updated).toLocaleString('id-ID') : 'Belum ada data dari HP kasir.';
+  }catch(e){ pantauInfo='⚠️ Gagal memuat. Cek internet, login, dan aturan database.'; }
+  if(!document.querySelector('.overlay') && document.activeElement.type!=='date') renderContent();
+}
+function renderPantau(){
+  const d=remote||{};
+  const trx=Object.values(d.trx||{}).filter(t=>t.date===pantauDate).sort((a,b)=>b.ts-a.ts);
+  const exp=Object.values(d.exp||{}).filter(e=>e.date===pantauDate).sort((a,b)=>b.ts-a.ts);
+  const sum=(a,f)=>a.reduce((s,x)=>s+(Number(f(x))||0),0);
+  const total=sum(trx,t=>t.total), qris=sum(trx.filter(t=>t.method==='qris'),t=>t.total), out=sum(exp,e=>e.amount);
+  const modal=(d.capital||{})[pantauDate]||0;
+  const tile=(l,v,c)=>`<div class="tile ${c||''}"><div class="tile-label">${l}</div><div class="tile-value">${v}</div></div>`;
+  return `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+      <input type="date" value="${pantauDate}" style="width:auto;" onchange="pantauDate=this.value||todayStr();this.blur();renderContent()">
+      <button class="btn" onclick="pullCloud()">↻ Muat ulang</button></div>
+    <div class="muted" style="margin-bottom:12px;">${pantauInfo}</div>
+    <div class="tiles">${tile('Pemasukan',formatRupiah(total),'clay')}${tile('Jumlah Transaksi',trx.length)}${tile('Tunai',formatRupiah(total-qris),'matcha')}${tile('QRIS',formatRupiah(qris),'matcha')}${tile('Pengeluaran',formatRupiah(out),'red')}${tile('Estimasi Kas',formatRupiah(modal-out+total-qris))}</div>
+    <div class="card pad" style="margin-bottom:16px;"><div class="section-title">Detail transaksi (ketuk untuk lihat)</div>
+    ${trx.length?trx.map(t=>`<details data-id="${escapeHtml(t.id)}" ${openTrx.has(t.id)?'open':''} ontoggle="this.open?openTrx.add(this.dataset.id):openTrx.delete(this.dataset.id)" style="padding:10px 0;border-bottom:1px solid var(--line);">
+      <summary>${formatTime(t.ts)} · ${escapeHtml(t.queueNo||'')} · <b>${formatRupiah(t.total)}</b> · ${t.method==='qris'?'QRIS':'Tunai'}</summary>
+      ${(t.items||[]).map(i=>`<div class="cart-total-row"><span>${escapeHtml(i.name)} x${Number(i.qty)}</span><span>${formatRupiah(i.price*i.qty)}</span></div>`).join('')}
+      ${t.discount>0?`<div class="cart-total-row"><span>Diskon</span><span>-${formatRupiah(t.discount)}</span></div>`:''}
+      ${t.method==='qris'?'':`<div class="muted">Dibayar ${formatRupiah(t.paid)}, kembali ${formatRupiah(t.change)}</div>`}
+    </details>`).join(''):'<div class="empty">Belum ada transaksi di tanggal ini.</div>'}</div>
+    <div class="card pad"><div class="section-title">Pengeluaran</div>
+    ${exp.length?exp.map(e=>`<div class="cart-total-row"><span>${escapeHtml(e.desc)}</span><span>${formatRupiah(e.amount)}</span></div>`).join(''):'<div class="muted">Tidak ada.</div>'}</div>`;
+}
+function openCloudDialog(){
+  const f=(id,l,v,type)=>`<div class="field"><label>${l}</label><input type="${type||'text'}" id="${id}" value="${escapeHtml(v||'')}" style="width:100%;padding:11px;"></div>`;
+  document.getElementById('dialogRoot').innerHTML=`<div class="overlay" onclick="if(event.target===this) closeDialog()"><div class="dialog">
+    <h3>Pantau dari HP lain</h3>
+    <div class="muted" style="margin-bottom:12px;">${cloud.refresh?'✅ Tersambung sebagai HP '+cloud.role:'Belum tersambung.'}</div>
+    <div class="field"><label>HP ini dipakai untuk</label><select id="c_role"><option value="kasir">Kasir (mengirim data)</option><option value="pantau" ${cloud.role==='pantau'?'selected':''}>Pemantau (hanya melihat)</option></select></div>
+    ${f('c_db','Alamat Firebase Database',state.settings.dbUrl)}${f('c_key','Web API Key',cloud.key)}${f('c_mail','Email',cloud.email,'email')}${f('c_pass','Password','','password')}
+    <div class="dialog-actions">${cloud.refresh?'<button class="btn btn-danger" onclick="cloudLogout()">Keluar</button>':''}<button class="btn" onclick="closeDialog()">Batal</button><button class="btn btn-primary" onclick="cloudLogin()">Sambungkan</button></div>
+  </div></div>`;
+}
+async function cloudLogin(){
+  const g=id=>document.getElementById(id).value.trim();
+  const url=normalizeDbUrl(g('c_db')), key=g('c_key'), email=g('c_mail'), role=g('c_role');
+  if(!url||!key||!email||!g('c_pass')){ showToast('Semua kolom wajib diisi.'); return; }
+  try{
+    const r=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key='+encodeURIComponent(key),{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({email,password:document.getElementById('c_pass').value,returnSecureToken:true})});
+    if(!r.ok) throw new Error('login');
+    const d=await r.json();
+    cloud={role,key,email,refresh:d.refreshToken}; tok={v:d.idToken,exp:Date.now()+3500000}; remote=null;
+    saveCloud();
+    state.settings.dbUrl=url; await saveState();
+    closeDialog(); renderTabs(); renderContent(); pullCloud(); pushCloud(); syncQueue();
+    showToast('Tersambung.');
+  }catch(e){ showToast('Gagal masuk. Cek API key, email, password, dan internet.'); }
+}
+function cloudLogout(){
+  if(!confirm('Putuskan sambungan di HP ini?')) return;
+  cloud={}; tok={v:'',exp:0}; remote=null; saveCloud();
+  closeDialog(); renderTabs(); renderContent();
+}
+
 /* ============ INIT ============ */
 async function init(){
   await loadState();
@@ -1623,7 +1738,9 @@ async function init(){
   setHdr();
   syncQueue();
   setInterval(()=>{ if(normalizeDbUrl(state.settings.dbUrl)) syncQueue(); }, 45000);
-  window.addEventListener('online', ()=>{ syncQueue(); });
+  window.addEventListener('online', ()=>{ syncQueue(); pushCloud(); });
+  pushCloud(); pullCloud();
+  setInterval(()=>{ pushCloud(); pullCloud(); }, 20000);
 }
 function setHdr(){
   const tb = document.querySelector('.topbar');
